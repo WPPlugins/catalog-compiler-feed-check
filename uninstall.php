@@ -5,7 +5,7 @@ function ccfc_remove_site_data()
 	global $wpdb;
 	wp_clear_scheduled_hook("ccfc_daily");
 	wp_clear_scheduled_hook("ccfc_batch");
-	foreach (["ccfc_settings", "ccfc_run", "ccfc_job_lock"] as $name) {
+	foreach (["ccfc_settings", "ccfc_run", "ccfc_once_run", "ccfc_job_lock"] as $name) {
 		delete_option($name);
 	}
 	$like = $wpdb->esc_like("ccfc_usage_") . "%";

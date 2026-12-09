@@ -100,6 +100,24 @@ function ccfc_queue()
 		wp_schedule_single_event(time() + 65, "ccfc_batch");
 	}
 }
+function ccfc_new_run($after = 0)
+{
+	global $wpdb;
+	return [
+		"day" => gmdate("Y-m-d"),
+		"status" => "queued",
+		"cursor" => $after,
+		"through" => (int) $wpdb->get_var(
+			"SELECT MAX(ID) FROM {$wpdb->posts} WHERE post_type IN ('product','product_variation') AND post_status='publish'",
+		),
+		"checked" => 0,
+		"calls" => 0,
+		"issues" => 0,
+		"details" => [],
+		"message" => "",
+		"next" => 0,
+	];
+}
 function ccfc_start()
 {
 	$s = ccfc_settings();
@@ -119,26 +137,7 @@ function ccfc_start()
 		if (isset($prev["day"]) && gmdate("Y-m-d") === $prev["day"]) {
 			return;
 		}
-		global $wpdb;
-		$max = (int) $wpdb->get_var(
-			"SELECT MAX(ID) FROM {$wpdb->posts} WHERE post_type IN ('product','product_variation') AND post_status='publish'",
-		);
-		update_option(
-			"ccfc_run",
-			[
-				"day" => gmdate("Y-m-d"),
-				"status" => "queued",
-				"cursor" => 0,
-				"through" => $max,
-				"checked" => 0,
-				"calls" => 0,
-				"issues" => 0,
-				"details" => [],
-				"message" => "",
-				"next" => 0,
-			],
-			false,
-		);
+		update_option("ccfc_run", ccfc_new_run(), false);
 		ccfc_queue();
 	} finally {
 		ccfc_unlock($lock);
@@ -179,8 +178,9 @@ function ccfc_tick()
 		ccfc_unlock($lock);
 	}
 }
-function ccfc_process($run, $s)
+function ccfc_process($run, $s, $once = false)
 {
+	$option = $once ? "ccfc_once_run" : "ccfc_run";
 	$ids = ccfc_product_ids($run["cursor"], $run["through"], 250);
 	$items = [];
 	$post_ids = [];
@@ -192,7 +192,7 @@ function ccfc_process($run, $s)
 			if (false === $encoded || strlen($encoded) + 2 > 1000000) {
 				$run["status"] = "stopped";
 				$run["message"] = "Product " . $id . " exceeds the request limit or could not be encoded.";
-				update_option("ccfc_run", $run, false);
+				update_option($option, $run, false);
 				return;
 			}
 			if ($bytes + strlen($encoded) + ($items ? 1 : 0) > 1000000) {
@@ -208,13 +208,15 @@ function ccfc_process($run, $s)
 		if (!ccfc_reserve($s["cap"])) {
 			$run["status"] = "stopped";
 			$run["message"] = "Monthly request allowance exhausted or reservation unavailable.";
-			update_option("ccfc_run", $run, false);
+			update_option($option, $run, false);
 			return;
 		}
 		$run["calls"]++;
 		$run["status"] = "sending";
 		$run["next"] = time() + 65;
-		update_option("ccfc_run", $run, false);
+		if (!update_option($option, $run, false)) {
+			return;
+		}
 		$lang = in_array($s["country"], ["DE", "FR"], true) ? strtolower($s["country"]) : "en";
 		$targets = [];
 		foreach (["google" => "tsv", "meta" => "csv"] as $channel => $format) {
@@ -261,6 +263,10 @@ function ccfc_process($run, $s)
 				isset($seen[$channel]) ||
 				!isset($result["issues"], $result["valid"], $result["invalid"]) ||
 				!is_array($result["issues"]) ||
+				!is_int($result["valid"]) ||
+				!is_int($result["invalid"]) ||
+				$result["valid"] < 0 ||
+				$result["invalid"] < 0 ||
 				$result["valid"] + $result["invalid"] !== count($items)
 			) {
 				$ok = false;
@@ -272,11 +278,14 @@ function ccfc_process($run, $s)
 			$run["status"] = "stopped";
 			$run["message"] =
 				"RapidAPI did not return a complete report. Check billing and credentials before the next run.";
-			update_option("ccfc_run", $run, false);
+			update_option($option, $run, false);
 			return;
 		}
 		$run["checked"] += count($items);
 		foreach ($data["results"] as $result) {
+			$channel = $result["target"]["channel"];
+			$run["valid"][$channel] = ($run["valid"][$channel] ?? 0) + $result["valid"];
+			$run["invalid"][$channel] = ($run["invalid"][$channel] ?? 0) + $result["invalid"];
 			foreach ($result["issues"] as $issue) {
 				if (!in_array($issue["severity"] ?? "", ["error", "warning"], true)) {
 					continue;
@@ -298,7 +307,15 @@ function ccfc_process($run, $s)
 		!$ids || $run["cursor"] >= $run["through"] || (count($ids) < 250 && end($ids) === $run["cursor"])
 			? "complete"
 			: "queued";
-	update_option("ccfc_run", $run, false);
+	if ($once) {
+		$more = "queued" === $run["status"];
+		$run["status"] = "complete";
+		$run["message"] = $items ? "" : "No eligible products in this batch. No request was sent.";
+		if ($more) {
+			$run["message"] = trim($run["message"] . " More catalog entries remain outside this check.");
+		}
+	}
+	update_option($option, $run, false);
 	if ("queued" === $run["status"]) {
 		ccfc_queue();
 	}

@@ -67,7 +67,7 @@ function ccfc_save_settings()
 	} finally {
 		ccfc_unlock($lock);
 	}
-	wp_safe_redirect(ccfc_admin_url());
+	wp_safe_redirect(ccfc_admin_url() . "#ccfc-once");
 	exit();
 }
 function ccfc_run_now()
@@ -78,6 +78,43 @@ function ccfc_run_now()
 	wp_safe_redirect(ccfc_admin_url());
 	exit();
 }
+function ccfc_run_once()
+{
+	ccfc_billing_access();
+	$after = isset($_POST["after"]) ? absint(wp_unslash($_POST["after"])) : 0;
+	$generation = isset($_POST["generation"]) ? sanitize_key(wp_unslash($_POST["generation"])) : "";
+	check_admin_referer("ccfc_once_" . $generation . "_" . $after);
+	$lock = ccfc_lock();
+	if (!$lock) {
+		wp_die("A check is already running. Return to Catalog Feed Check to see the result.");
+	}
+	$error = "";
+	try {
+		$previous = get_option("ccfc_once_run", []);
+		$s = ccfc_settings();
+		// Ignore replayed forms under the same lock that guards budget and report updates.
+		if ($generation === ($previous["id"] ?? "first")) {
+			if (!function_exists("wc_get_product") || !ccfc_key($s) || ccfc_reserved() >= $s["cap"]) {
+				$error = "Check your RapidAPI key and remaining monthly allowance before running a paid check.";
+			} else {
+				$run = ccfc_new_run($after);
+				$run["id"] = wp_generate_uuid4();
+				if (update_option("ccfc_once_run", $run, false)) {
+					ccfc_process($run, $s, true);
+				} else {
+					$error = "The check could not be saved. No request was sent.";
+				}
+			}
+		}
+	} finally {
+		ccfc_unlock($lock);
+	}
+	if ($error) {
+		wp_die(esc_html($error));
+	}
+	wp_safe_redirect(($after ? add_query_arg("ccfc_after", $after, ccfc_admin_url()) : ccfc_admin_url()) . "#ccfc-once-result");
+	exit();
+}
 function ccfc_product_anchor($id, $label)
 {
 	$url = ccfc_edit_link($id);
@@ -85,6 +122,47 @@ function ccfc_product_anchor($id, $label)
 		echo '<a href="' . esc_url($url) . '">' . esc_html($label) . "</a>";
 	} else {
 		echo esc_html($label);
+	}
+}
+function ccfc_report($title, $run)
+{
+	if ($run) {
+		echo "<h2>" . esc_html($title) . "</h2><p>" .
+			esc_html(
+				$run["day"] .
+					" UTC · " .
+					$run["status"] .
+					" · " .
+					$run["checked"] .
+					" products checked · " .
+					$run["calls"] .
+					" request(s) reserved · " .
+					$run["issues"] .
+					" channel findings. " .
+					$run["message"],
+			) .
+			"</p>";
+		if (in_array($run["status"], ["queued", "sending"], true) && isset($run["id"])) {
+			echo "<p>If the check was interrupted, review RapidAPI usage before starting a new one.</p>";
+		}
+		foreach ($run["valid"] ?? [] as $channel => $valid) {
+			echo "<p>" . esc_html(ucfirst($channel) . ": " . $valid . " ready, " . $run["invalid"][$channel] . " with blocking findings.") . "</p>";
+		}
+		if ($run["details"]) {
+			echo '<table class="widefat striped"><caption>First 200 channel findings</caption><thead><tr><th>Product</th><th>Channel</th><th>Field</th><th>Finding</th></tr></thead><tbody>';
+			foreach ($run["details"] as $item) {
+				echo "<tr><td>";
+				ccfc_product_anchor($item["id"], $item["sku"] ?: "#" . $item["id"]);
+				echo "</td><td>" .
+					esc_html($item["channel"]) .
+					"</td><td>" .
+					esc_html($item["field"]) .
+					"</td><td>" .
+					esc_html($item["text"]) .
+					"</td></tr>";
+			}
+			echo "</tbody></table>";
+		}
 	}
 }
 function ccfc_page()
@@ -103,6 +181,9 @@ function ccfc_page()
 	$more = count($ids) > 50;
 	$shown = array_slice($ids, 0, 50);
 	echo "<h2>Local product checks</h2><p>Review published products and variations for missing or duplicate SKUs, titles, images and prices. These checks run on your store.</p>";
+	if ($shown && current_user_can("manage_options")) {
+		echo '<p><a href="#ccfc-once">See the optional Google and Meta check (US $0.01)</a></p>';
+	}
 	echo '<table class="widefat striped"><thead><tr><th>Product or variation</th><th>SKU</th><th>What to fix</th></tr></thead><tbody>';
 	$count = 0;
 	foreach ($shown as $id) {
@@ -136,43 +217,29 @@ function ccfc_page()
 			'">Next products →</a>';
 	}
 	echo "</p>";
-	$run = get_option("ccfc_run", []);
-	if ($run) {
-		echo "<h2>Last scheduled check</h2><p>" .
-			esc_html(
-				$run["day"] .
-					" UTC · " .
-					$run["status"] .
-					" · " .
-					$run["checked"] .
-					" products checked · " .
-					$run["calls"] .
-					" request(s) reserved · " .
-					$run["issues"] .
-					" channel findings. " .
-					$run["message"],
-			) .
-			"</p>";
-		if ($run["details"]) {
-			echo '<table class="widefat striped"><caption>First 200 channel findings</caption><thead><tr><th>Product</th><th>Channel</th><th>Field</th><th>Finding</th></tr></thead><tbody>';
-			foreach ($run["details"] as $item) {
-				echo "<tr><td>";
-				ccfc_product_anchor($item["id"], $item["sku"] ?: "#" . $item["id"]);
-				echo "</td><td>" .
-					esc_html($item["channel"]) .
-					"</td><td>" .
-					esc_html($item["field"]) .
-					"</td><td>" .
-					esc_html($item["text"]) .
-					"</td></tr>";
-			}
-			echo "</tbody></table>";
+	$once = get_option("ccfc_once_run", []);
+	if (current_user_can("manage_options")) {
+		$s = ccfc_settings();
+		echo '<h2 id="ccfc-once">Check this batch for Google and Meta</h2><p>Send up to 250 published catalog entries starting on this page. One US $0.01 API request checks both channels and shows which products to edit. Daily checks are optional. RapidAPI charges for bandwidth separately.</p>';
+		if ($shown && ccfc_key($s) && ccfc_reserved() < $s["cap"]) {
+			echo '<form method="post" action="' . esc_url(admin_url("admin-post.php")) . '"><input type="hidden" name="action" value="ccfc_once"><input type="hidden" name="after" value="' . esc_attr($after) . '">';
+			$generation = $once["id"] ?? "first";
+			echo '<input type="hidden" name="generation" value="' . esc_attr($generation) . '">';
+			wp_nonce_field("ccfc_once_" . $generation . "_" . $after);
+			submit_button("Run one Google and Meta check — US $0.01");
+			echo "</form>";
+		} elseif ($shown) {
+			echo '<p><a href="https://feeds.newbsscraping.com/go/wordpress-pricing">Get a RapidAPI key and view pricing</a>, then <a href="#ccfc-settings">configure your key and monthly cap</a>. A cap of 1 allows one request this UTC month.</p>';
 		}
 	}
+	echo '<div id="ccfc-once-result">';
+	ccfc_report("Last one-time check", $once);
+	echo "</div>";
+	ccfc_report("Last scheduled check", get_option("ccfc_run", []));
 	if (current_user_can("manage_options")) {
 		$s = ccfc_settings(); ?>
-		<h2>Scheduled Google and Meta checks</h2>
-		<p>Each request sends up to 250 product records to Catalog Compiler through RapidAPI at US $0.01 per request. This monthly cap covers requests sent by this installation, including unsuccessful attempts. RapidAPI bandwidth and other applications are billed separately.</p>
+		<h2 id="ccfc-settings">Paid check settings</h2>
+		<p>Each request sends up to 250 product records to Catalog Compiler through RapidAPI at US $0.01 per request. One-time and daily checks share this monthly cap. It covers requests sent by this installation, including unsuccessful attempts. RapidAPI bandwidth and other applications are billed separately.</p>
 		<p><?php echo esc_html(ccfc_reserved() . " of " . $s["cap"] . " requests reserved this UTC month."); ?></p>
 		<form method="post" action="<?php echo esc_url(admin_url("admin-post.php")); ?>">
 			<input type="hidden" name="action" value="ccfc_save"><?php wp_nonce_field("ccfc_save"); ?>
@@ -181,6 +248,7 @@ function ccfc_page()
    ); ?>"></label>
 			<label><input type="checkbox" name="clear_key" value="1"> Clear saved key</label></p>
 			<p>A saved key is held in the WordPress database. Administrators can instead define <code>CATALOG_COMPILER_RAPIDAPI_KEY</code> in wp-config.php.</p>
+			<p>For your first one-time check, set the cap to 1 and leave daily checks off. Saving settings with daily checks off sends no products.</p>
 			<p><label>Monthly request cap <input type="number" required name="cap" min="0" max="100000" value="<?php echo esc_attr(
    	$s["cap"],
    ); ?>"></label> (100 requests = US $1.00 in API fees)</p>
